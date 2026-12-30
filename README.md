@@ -18,19 +18,21 @@ flowchart LR
     A -->|HITL Pause: interrupt_after| H{Human Review}
     H -->|Request Changes| A
     H -->|Reject| END2([End])
-    H -->|Approve| C[Coder Node]
+    H -->|Approve| TW[Independent Test Writer]
+    TW --> C[Coder Node]
     C --> T[Sandbox Tester Node]
     T -->|"Failed & attempts < 3 (ReAct)"| C
     T -->|Passed or max retries| D[Documenter Node]
-    D --> END3([End + ZIP])
+    D --> END3([End + ZIP / GitHub])
 ```
 
 ## Key Concepts Showcased
 - **Structured Outputs (`Pydantic`)**: `ArchitecturePlan` and `CodeOutput` enforce validated JSON responses via `with_structured_output()`.
 - **Stateful Orchestration (`LangGraph`)**: `StateGraph(AgentState)` with conditional routing (`route_after_guardrail`, `route_after_tester`).
 - **Human-in-the-Loop (HITL)**: `MemorySaver` checkpointer + `interrupt_after=["architect"]` pauses for plan review (Approve / Request Changes / Reject) without interrupting the retry loop.
-- **ReAct-style Self-Correction + SSE Streaming**: Failing `pytest` tracebacks and prior code are fed back to the Coder node (up to 3 attempts), streamed live to the UI via `POST /approve/stream`.
-- **Sandboxed Execution**: AST-based import/builtin blocklist (`os`, `sys`, `subprocess`, `eval`, `exec`, `open`, etc.) + `tempfile.TemporaryDirectory()` + 10s `subprocess` timeout.
+- **Independent Test Writer (`test_writer_node`)**: Writes `test_solution.py` strictly from the `ArchitecturePlan` without seeing `solution.py`, eliminating shared-misunderstanding bias.
+- **ReAct-style Self-Correction + SSE Streaming**: Failing `pytest` tracebacks and prior code are fed back to the Coder node (up to 3 attempts), streamed live to the UI via `POST /approve/stream`, with line-by-line retry diffs and token tracking.
+- **Hardened Sandbox (`SANDBOX_MODE=docker|subprocess|auto`)**: AST static filter (`os`, `sys`, `subprocess`, `eval`, `exec`, `open`, etc.) + throwaway Docker container (`--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user 65534:65534`, `--memory 256m`, `--cpus 0.5`, `--pids-limit 64`, `docker rm -f` on timeout). `SANDBOX_MODE=docker` fails closed if Docker is unavailable. *Docker sandbox runs locally and with `docker compose`; the free-tier cloud demo uses the AST + subprocess fallback.*
 - **Persistence & Auth**: SQLite (`users`, `sessions`, `projects`) with salted PBKDF2-HMAC-SHA256 password hashing and Bearer token authentication.
 
 ## API Endpoints
@@ -49,6 +51,7 @@ flowchart LR
 | `POST` | `/approve` | Yes | Approve or request plan changes (sync) |
 | `POST` | `/approve/stream` | Yes | Approve & stream live node progress via SSE |
 | `GET` | `/download/{thread_id}` | Yes | Download `solution.py`, `test_solution.py`, `README.md` as ZIP |
+| `POST` | `/push-github` | Yes | Push generated bundle to GitHub using user-supplied token (never stored) |
 
 ## Evaluation Benchmark (`evals/run_eval.py`)
 
@@ -60,28 +63,37 @@ python -m evals.run_eval
 python -m evals.run_eval --limit 3
 ```
 
-> **Benchmark Results** (Model: `gemini-3.5-flash-lite`, Date: `2026-12-30`, `MAX_RETRIES=3`):
-> - **Pass Rate:** `13/15 (86.7%)` — *7/15 passed on Attempt 1, and **6 more fixed themselves via the ReAct-style retry loop**!*
-> - **Average Attempts:** `1.67 / 3`
-> - **Average Time:** `29.53s`
+> **Before vs After Benchmark** (Model: `gemini-3.5-flash-lite`, Date: `2026-12-30`, `MAX_RETRIES=3`):
+>
+> | Architecture Version | Pass Rate | Avg Attempts | Avg Time |
+> | :--- | :---: | :---: | :---: |
+> | Coder writes its own tests | `13/15 (86.7%)` | `1.67` | `29.53s` |
+> | **Independent Test Writer** (tests from plan only) | **`11/15 (73.3%)`** | **`1.73`** | **`32.16s`** |
+>
+> *Why did pass rate drop from 86.7% to 73.3%?* Separating test generation from implementation removes shared-misunderstanding bias—independent tests strictly enforce the `ArchitecturePlan` contract and surface edge-case or signature disagreements (and notably, both `Token Bucket` and `Password Validator` passed under the new split).
+
+<details>
+<summary>Full 15-Task Independent Test Writer Results (11/15 passed)</summary>
 
 | Task | Result | Attempts | Time (s) |
 | :--- | :---: | :---: | :---: |
-| LRU Cache | ✅ Pass | 2/3 | 43.61 |
-| Token Bucket | ❌ FAIL | 3/3 | 64.95 |
-| Password Validator | ❌ FAIL | 3/3 | 40.29 |
-| CSV Parser | ✅ Pass | 2/3 | 29.94 |
-| Interval Merger | ✅ Pass | 2/3 | 32.98 |
-| MinStack | ✅ Pass | 1/3 | 24.56 |
-| Trie Prefix Tree | ✅ Pass | 1/3 | 10.22 |
-| JSON Flattener | ✅ Pass | 1/3 | 14.68 |
-| Roman Numerals | ✅ Pass | 1/3 | 9.29 |
-| Balanced Brackets | ✅ Pass | 2/3 | 19.23 |
-| Run-Length Encoding | ✅ Pass | 2/3 | 47.31 |
-| Anagram Grouper | ✅ Pass | 1/3 | 21.14 |
-| Binary Search Variants | ✅ Pass | 2/3 | 22.95 |
-| URL Query Parser | ✅ Pass | 1/3 | 34.77 |
-| Topological Sort | ✅ Pass | 1/3 | 26.98 |
+| LRU Cache | ✅ Pass | 1/3 | 27.75 |
+| Token Bucket | ✅ Pass | 2/3 | 28.21 |
+| Password Validator | ✅ Pass | 1/3 | 14.01 |
+| CSV Parser | ✅ Pass | 1/3 | 38.93 |
+| Interval Merger | ✅ Pass | 1/3 | 36.78 |
+| MinStack | ✅ Pass | 1/3 | 10.74 |
+| Trie Prefix Tree | ✅ Pass | 1/3 | 23.15 |
+| JSON Flattener | ✅ Pass | 1/3 | 45.65 |
+| Roman Numerals | ❌ FAIL | 3/3 | 50.37 |
+| Balanced Brackets | ❌ FAIL | 3/3 | 20.32 |
+| Run-Length Encoding | ❌ FAIL | 3/3 | 28.48 |
+| Anagram Grouper | ❌ FAIL | 3/3 | 68.98 |
+| Binary Search Variants | ✅ Pass | 2/3 | 42.48 |
+| URL Query Parser | ✅ Pass | 2/3 | 27.74 |
+| Topological Sort | ✅ Pass | 1/3 | 18.78 |
+
+</details>
 
 ## Running Tests
 
@@ -119,7 +131,7 @@ docker compose up --build
 ```
 
 ## Limitations & Production Trade-offs
-- **Sandbox Isolation**: Uses AST static analysis + `tempfile.TemporaryDirectory()` + `subprocess` timeout rather than OS-level container/seccomp isolation (e.g., gVisor or Firecracker). Suitable for demo/educational workloads, not untrusted multi-tenant execution.
-- **In-Memory Checkpointer**: LangGraph's `MemorySaver` stores paused HITL threads in RAM, so a server restart clears active *in-flight* HITL threads (completed projects remain saved in SQLite). Production deployments should use `PostgresSaver`.
-- **Ephemeral Free-Tier Storage**: On free cloud hosts (e.g., Render Free), local `codeforge.db` resets on redeploy unless backed by a persistent disk or external Postgres database.
-- **Single-Module Scope**: Code generation targets self-contained single-module solutions (`solution.py` + `test_solution.py`) rather than multi-file repositories.
+- **Cloud Demo Sandbox Fallback**: Render and Streamlit Cloud free tiers do not permit nested Docker containers, so the live cloud demo runs the **AST + `TemporaryDirectory` subprocess** fallback (`Executed In: Subprocess`), while local / VM deployments with Docker run the hardened container (`Executed In: Docker`). Setting `SANDBOX_MODE=docker` enforces fail-closed behavior.
+- **No Host Docker Socket Mount**: `docker-compose.yml` intentionally does **not** mount `/var/run/docker.sock` into the backend container (which would grant host root equivalence). Production container sandboxing should use a dedicated isolated runner service (e.g., gVisor / Firecracker / rootless DinD).
+- **Independent Test Writer Trade-off**: Generating tests from `ArchitecturePlan` reduces shared misunderstandings, though both agents still share the same underlying LLM family and a rigid test can occasionally push the Coder to adapt to an ambiguous spec.
+- **In-Memory Checkpointer & Ephemeral Disk**: LangGraph's `MemorySaver` stores active paused HITL threads in RAM, and Render's free tier resets local `codeforge.db` on redeploy. Production deployments should use `PostgresSaver` and managed Postgres.

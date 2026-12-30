@@ -950,6 +950,7 @@ if st.session_state.status == "completed" and st.session_state.result:
     passed = res.get("tests_passed", False)
     elapsed = res.get("elapsed_seconds")
     total_tokens = res.get("total_tokens", 0)
+    sandbox_mode = res.get("sandbox_mode") or "Subprocess"
     attempt_history = res.get("attempt_history") or []
     loc = len(sol_code.splitlines()) + len(test_code.splitlines())
 
@@ -957,7 +958,7 @@ if st.session_state.status == "completed" and st.session_state.result:
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Tests Passed", "PASSED ✅" if passed else "FAILED ❌")
     m2.metric("Attempts Used", f"Attempt {iterations} of 3")
-    m3.metric("Lines of Code", f"{loc} LOC")
+    m3.metric("Executed In", sandbox_mode)
     m4.metric("Tokens Used", f"{total_tokens:,}" if total_tokens else "—")
     m5.metric("Time Taken", f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "Saved")
 
@@ -985,6 +986,10 @@ if st.session_state.status == "completed" and st.session_state.result:
             )
     with gh_col:
         with st.expander("🚀 Push directly to GitHub"):
+            st.caption(
+                "Your token is used only for this request (minimum `public_repo` or `repo` scope) "
+                "and is **never stored or logged**. Only `solution.py`, `test_solution.py`, and `README.md` are pushed."
+            )
             gh_repo = st.text_input("New Repo Name", value=f"codeforge-{st.session_state.thread_id[:6]}")
             gh_token = st.text_input("GitHub Token (repo scope)", type="password")
             gh_priv = st.checkbox("Private repository", value=False)

@@ -22,7 +22,7 @@ from backend.prompts import (
     DOCUMENTER_SYSTEM_PROMPT,
     TEST_WRITER_SYSTEM_PROMPT,
 )
-from backend.sandbox import run_tests_in_sandbox
+from backend.sandbox import run_tests_with_metadata
 from backend.state import AgentState, ArchitecturePlan, SolutionOutput, TestOutput
 
 load_dotenv()
@@ -198,7 +198,7 @@ def coder_node(state: AgentState) -> dict:
 
 def tester_node(state: AgentState) -> dict:
     """Node 5: Run generated code & independent tests inside the isolated sandbox."""
-    passed, output = run_tests_in_sandbox(
+    passed, output, sandbox_mode = run_tests_with_metadata(
         solution_code=state["solution_code"],
         test_code=state["test_code"],
         timeout_seconds=10,
@@ -206,11 +206,12 @@ def tester_node(state: AgentState) -> dict:
 
     history = list(state.get("attempt_history") or [])
     if history:
-        history[-1] = {**history[-1], "passed": passed, "test_output": output}
+        history[-1] = {**history[-1], "passed": passed, "test_output": output, "sandbox_mode": sandbox_mode}
 
     return {
         "tests_passed": passed,
         "test_output": output,
+        "sandbox_mode": sandbox_mode,
         "attempt_history": history,
     }
 

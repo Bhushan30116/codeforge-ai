@@ -123,6 +123,7 @@ class ApproveResponse(BaseModel):
     test_output: Optional[str] = None
     iterations: int = 0
     attempt_history: list[dict[str, Any]] = Field(default_factory=list)
+    sandbox_mode: Optional[str] = None
     total_tokens: int = 0
     elapsed_seconds: Optional[float] = None
     readme_md: Optional[str] = None
@@ -351,6 +352,7 @@ def approve_or_revise(
             test_output=result.get("test_output"),
             iterations=result.get("iterations", 0),
             attempt_history=result.get("attempt_history", []),
+            sandbox_mode=result.get("sandbox_mode"),
             total_tokens=result.get("total_tokens", 0),
             elapsed_seconds=elapsed,
             readme_md=result.get("readme_md"),
@@ -424,6 +426,7 @@ def approve_stream(
                     "test_output": final_values.get("test_output"),
                     "iterations": final_values.get("iterations", 0),
                     "attempt_history": final_values.get("attempt_history", []),
+                    "sandbox_mode": final_values.get("sandbox_mode"),
                     "total_tokens": final_values.get("total_tokens", 0),
                     "elapsed_seconds": elapsed,
                     "readme_md": final_values.get("readme_md"),

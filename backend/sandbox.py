@@ -4,9 +4,13 @@ Defense-in-depth layers:
 1. AST-based static analysis (`check_code_safety`) to catch syntax errors and block
    dangerous imports (`os`, `subprocess`, `socket`, etc.) and builtins (`eval`, `exec`, `open`).
 2. Ephemeral `tempfile.TemporaryDirectory()` for isolated workspace files.
-3. Hardened throwaway Docker container (`--network none`, `--read-only`, `--user 65534:65534`,
-   `--memory 256m`, `--cpus 0.5`, `--pids-limit 64`) when Docker is available (`SANDBOX_MODE=auto|docker`),
-   with clean fallback to local `subprocess` timeout (`SANDBOX_MODE=local` or when no Docker daemon exists).
+3. Hardened throwaway Docker container (`--network none`, `--read-only`, `--cap-drop ALL`,
+   `--security-opt no-new-privileges`, `--user 65534:65534`, `--memory 256m`, `--cpus 0.5`,
+   `--pids-limit 64`, plus `docker rm -f` on timeout).
+4. Explicit `SANDBOX_MODE=docker|subprocess|auto`:
+   - `docker`: fails closed if Docker is unavailable (never falls back silently).
+   - `subprocess`: runs in an isolated TemporaryDirectory subprocess with timeout.
+   - `auto` (default): uses Docker when reachable, otherwise subprocess fallback.
 """
 
 import ast
@@ -15,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 BLOCKED_MODULES: set[str] = {
@@ -65,17 +70,28 @@ def check_code_safety(code: str, filename: str) -> str | None:
     return None
 
 
-def build_docker_command(tmp_dir: str, image: str = DEFAULT_SANDBOX_IMAGE) -> list[str]:
+def build_docker_command(
+    tmp_dir: str,
+    image: str = DEFAULT_SANDBOX_IMAGE,
+    container_name: str | None = None,
+) -> list[str]:
     """Build a hardened `docker run` command for untrusted pytest execution."""
+    cname = container_name or f"codeforge_sbx_{uuid.uuid4().hex[:12]}"
     return [
         "docker",
         "run",
         "--rm",
+        "--name",
+        cname,
         "--network",
         "none",
         "--read-only",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=64m",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
         "--user",
         "65534:65534",
         "--memory",
@@ -115,27 +131,51 @@ def is_docker_available() -> bool:
         return False
 
 
-def run_tests_in_sandbox(
+def _kill_container(container_name: str) -> None:
+    """Best-effort force removal of a timed-out sandbox container."""
+    try:
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def run_tests_with_metadata(
     solution_code: str,
     test_code: str,
     timeout_seconds: int = 10,
-) -> tuple[bool, str]:
-    """Write solution & test files to a temp directory and run pytest safely."""
+) -> tuple[bool, str, str]:
+    """Run pytest safely and return `(tests_passed, test_output, sandbox_mode)`."""
     for code, fname in ((solution_code, "solution.py"), (test_code, "test_solution.py")):
         violation = check_code_safety(code, fname)
         if violation:
-            return False, f"Sandbox Security/Syntax Check Failed:\n{violation}"
+            return False, f"Sandbox Security/Syntax Check Failed:\n{violation}", "AST Filter"
 
     mode = os.getenv("SANDBOX_MODE", "auto").lower()
-    use_docker = mode == "docker" or (mode == "auto" and is_docker_available())
+    docker_ok = is_docker_available()
+
+    if mode == "docker" and not docker_ok:
+        return (
+            False,
+            "Sandbox Error: SANDBOX_MODE=docker is required, but Docker daemon is unavailable (fail-closed).",
+            "Docker (unavailable)",
+        )
+
+    use_docker = mode == "docker" or (mode == "auto" and docker_ok)
+    sandbox_label = "Docker" if use_docker else "Subprocess"
 
     with tempfile.TemporaryDirectory(prefix="codeforge_sandbox_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         (tmp_path / "solution.py").write_text(solution_code, encoding="utf-8")
         (tmp_path / "test_solution.py").write_text(test_code, encoding="utf-8")
 
+        container_name = f"codeforge_sbx_{uuid.uuid4().hex[:12]}"
         cmd = (
-            build_docker_command(tmp_dir)
+            build_docker_command(tmp_dir, container_name=container_name)
             if use_docker
             else [sys.executable, "-m", "pytest", "-v", "--tb=short"]
         )
@@ -149,9 +189,11 @@ def run_tests_in_sandbox(
                 timeout=timeout_seconds,
             )
         except subprocess.TimeoutExpired:
-            return False, f"Sandbox Timeout: pytest exceeded the {timeout_seconds}s limit."
+            if use_docker:
+                _kill_container(container_name)
+            return False, f"Sandbox Timeout: pytest exceeded the {timeout_seconds}s limit.", sandbox_label
         except OSError as exc:
-            return False, f"Sandbox Execution Error: {exc}"
+            return False, f"Sandbox Execution Error: {exc}", sandbox_label
 
         combined_output = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
         combined_output = combined_output.strip()
@@ -159,4 +201,14 @@ def run_tests_in_sandbox(
         if len(combined_output) > 6000:
             combined_output = "...[truncated]...\n" + combined_output[-6000:]
 
-        return result.returncode == 0, combined_output
+        return result.returncode == 0, combined_output, sandbox_label
+
+
+def run_tests_in_sandbox(
+    solution_code: str,
+    test_code: str,
+    timeout_seconds: int = 10,
+) -> tuple[bool, str]:
+    """Compatibility wrapper returning `(tests_passed, test_output)`."""
+    passed, output, _ = run_tests_with_metadata(solution_code, test_code, timeout_seconds)
+    return passed, output

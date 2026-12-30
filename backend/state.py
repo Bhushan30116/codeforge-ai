@@ -66,6 +66,7 @@ class AgentState(TypedDict, total=False):
     # Sandbox Tester output
     tests_passed: bool
     test_output: str
+    sandbox_mode: str
 
     # Cost / Observability
     total_tokens: int
