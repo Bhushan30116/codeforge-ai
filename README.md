@@ -1,6 +1,9 @@
 # CodeForge AI — Autonomous Software Engineering Team
 
-A production-style multi-agent AI system built with **LangGraph**, **Pydantic**, **FastAPI**, **Streamlit**, and **Docker**.
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Streamlit-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://codeforge-ai-nrtuoohzm9ukjewcincjwf.streamlit.app/)
+[![Backend API](https://img.shields.io/badge/API%20Docs-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://codeforge-ai-4spa.onrender.com/docs)
+
+A production-style multi-agent AI system built with **LangGraph**, **Pydantic**, **FastAPI**, **SQLite**, **Streamlit**, and **Docker**.
 
 CodeForge AI takes a plain-English feature requirement, designs a structured architecture plan, pauses for **Human-in-the-Loop (HITL)** approval, writes `solution.py` + `test_solution.py`, executes `pytest` inside an isolated sandbox, self-corrects failing code by reading tracebacks (up to 3 retries), and packages the tested code with a generated `README.md` into a downloadable `.zip`.
 
