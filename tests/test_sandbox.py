@@ -1,6 +1,6 @@
-"""Unit tests for the AST safety checker and pytest sandbox."""
+"""Unit tests for the AST safety checker, Docker command builder, and pytest sandbox."""
 
-from backend.sandbox import check_code_safety, run_tests_in_sandbox
+from backend.sandbox import build_docker_command, check_code_safety, run_tests_in_sandbox
 
 
 def test_safe_code_passes_ast_check():
@@ -41,3 +41,15 @@ def test_run_tests_in_sandbox_fails_on_assertion():
     assert passed is False
     assert "FAILED" in output
     assert "assert 7 == 12" in output
+
+
+def test_build_docker_command_has_hardened_flags():
+    cmd = build_docker_command("/tmp/sample_dir")
+    joined = " ".join(cmd)
+    assert "--network none" in joined
+    assert "--read-only" in joined
+    assert "--user 65534:65534" in joined
+    assert "--memory 256m" in joined
+    assert "--cpus 0.5" in joined
+    assert "--pids-limit 64" in joined
+    assert "/tmp/sample_dir:/workspace:ro" in joined

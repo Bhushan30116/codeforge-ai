@@ -12,13 +12,16 @@ Endpoints:
 - GET    /download/{thread_id} Download solution.py, test_solution.py, README.md as ZIP
 """
 
+import base64
 import io
 import json
 import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
+
+import requests as http_requests
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -119,8 +122,17 @@ class ApproveResponse(BaseModel):
     tests_passed: Optional[bool] = None
     test_output: Optional[str] = None
     iterations: int = 0
+    attempt_history: list[dict[str, Any]] = Field(default_factory=list)
+    total_tokens: int = 0
     elapsed_seconds: Optional[float] = None
     readme_md: Optional[str] = None
+
+
+class PushGitHubRequest(BaseModel):
+    thread_id: str
+    github_token: str = Field(..., min_length=10)
+    repo_name: str = Field(..., min_length=1, max_length=100)
+    private: bool = False
 
 
 class RefineRequest(BaseModel):
@@ -338,6 +350,8 @@ def approve_or_revise(
             tests_passed=result.get("tests_passed"),
             test_output=result.get("test_output"),
             iterations=result.get("iterations", 0),
+            attempt_history=result.get("attempt_history", []),
+            total_tokens=result.get("total_tokens", 0),
             elapsed_seconds=elapsed,
             readme_md=result.get("readme_md"),
         )
@@ -409,6 +423,8 @@ def approve_stream(
                     "tests_passed": final_values.get("tests_passed"),
                     "test_output": final_values.get("test_output"),
                     "iterations": final_values.get("iterations", 0),
+                    "attempt_history": final_values.get("attempt_history", []),
+                    "total_tokens": final_values.get("total_tokens", 0),
                     "elapsed_seconds": elapsed,
                     "readme_md": final_values.get("readme_md"),
                 },
@@ -446,3 +462,51 @@ def download_zip(
         media_type="application/zip",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
+
+
+@app.post("/push-github")
+def push_to_github(
+    req: PushGitHubRequest,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """Create a GitHub repository and push solution.py, test_solution.py, and README.md."""
+    project = db.get_project(req.thread_id, current_user["id"])
+    if not project or not project.get("solution_code"):
+        raise HTTPException(status_code=404, detail="Completed project not found.")
+
+    gh_headers = {
+        "Authorization": f"Bearer {req.github_token}",
+        "Accept": "application/vnd.github+json",
+    }
+
+    user_resp = http_requests.get("https://api.github.com/user", headers=gh_headers, timeout=15)
+    if not user_resp.ok:
+        raise HTTPException(status_code=401, detail="Invalid GitHub token.")
+    owner = user_resp.json()["login"]
+
+    create_resp = http_requests.post(
+        "https://api.github.com/user/repos",
+        headers=gh_headers,
+        json={"name": req.repo_name, "private": req.private, "auto_init": False},
+        timeout=15,
+    )
+    if create_resp.status_code not in (201, 422):
+        raise HTTPException(status_code=400, detail=f"GitHub repo creation failed: {create_resp.text}")
+
+    files = {
+        "solution.py": project.get("solution_code") or "",
+        "test_solution.py": project.get("test_code") or "",
+        "README.md": project.get("readme_md") or "",
+    }
+    for fname, content in files.items():
+        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        put_resp = http_requests.put(
+            f"https://api.github.com/repos/{owner}/{req.repo_name}/contents/{fname}",
+            headers=gh_headers,
+            json={"message": f"Add {fname} via CodeForge AI", "content": b64},
+            timeout=15,
+        )
+        if not put_resp.ok:
+            raise HTTPException(status_code=400, detail=f"Failed to push {fname}: {put_resp.text}")
+
+    return {"repo_url": f"https://github.com/{owner}/{req.repo_name}"}

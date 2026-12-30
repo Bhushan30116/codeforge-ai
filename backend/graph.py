@@ -1,13 +1,13 @@
 """LangGraph multi-agent workflow for CodeForge AI.
 
-Key LangGraph concepts demonstrated here:
-- StateGraph: A directed graph where every node reads/updates a shared `AgentState`.
-- Nodes: Plain Python functions taking `state: AgentState` and returning a dict of updates.
-- Conditional Edges: Router functions that inspect `state` to decide the next node.
-- MemorySaver + `interrupt_before`: Checkpoints state so execution can pause for
-  Human-in-the-Loop (HITL) approval before running the Coder node.
+Pipeline:
+    START -> guardrail -> architect -> [HITL pause] -> test_writer -> coder -> tester
+                                                                        ^         |
+                                                                        | (retry) v
+                                                                      documenter -> END
 """
 
+import difflib
 import os
 import re
 from dotenv import load_dotenv
@@ -20,15 +20,15 @@ from backend.prompts import (
     ARCHITECT_SYSTEM_PROMPT,
     CODER_SYSTEM_PROMPT,
     DOCUMENTER_SYSTEM_PROMPT,
+    TEST_WRITER_SYSTEM_PROMPT,
 )
 from backend.sandbox import run_tests_in_sandbox
-from backend.state import AgentState, ArchitecturePlan, CodeOutput
+from backend.state import AgentState, ArchitecturePlan, SolutionOutput, TestOutput
 
 load_dotenv()
 
 MAX_RETRIES = 3
 
-# Simple guardrail patterns to reject obviously unsafe or out-of-scope requests
 UNSAFE_PATTERNS = [
     r"\brm\s+-rf\b",
     r"\breverse\s+shell\b",
@@ -43,6 +43,25 @@ def get_llm(temperature: float = 0.1) -> ChatGoogleGenerativeAI:
     """Create the LLM client lazily so importing this module doesn't require an API key."""
     model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     return ChatGoogleGenerativeAI(model=model_name, temperature=temperature)
+
+
+def _strip_code_fences(code: str) -> str:
+    """Remove accidental markdown ```python ... ``` fences from LLM code output."""
+    text = code.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def _extract_tokens(raw_msg) -> int:
+    """Safely extract total_tokens from a LangChain AIMessage's usage_metadata."""
+    usage = getattr(raw_msg, "usage_metadata", None) or {}
+    return int(usage.get("total_tokens", 0) or 0)
 
 
 # ---------------------------------------------------------------------------
@@ -76,80 +95,128 @@ def guardrail_node(state: AgentState) -> dict:
 
 def architect_node(state: AgentState) -> dict:
     """Node 2: Design a structured `ArchitecturePlan` using Pydantic structured output."""
-    llm = get_llm(temperature=0.1).with_structured_output(ArchitecturePlan)
+    llm = get_llm(temperature=0.1).with_structured_output(ArchitecturePlan, include_raw=True)
 
     user_prompt = f"Feature Requirement:\n{state['requirement']}"
     if state.get("human_feedback"):
         user_prompt += f"\n\nHuman Feedback to Incorporate:\n{state['human_feedback']}"
 
-    plan = llm.invoke([
+    res = llm.invoke([
         SystemMessage(content=ARCHITECT_SYSTEM_PROMPT),
         HumanMessage(content=user_prompt),
     ])
-    return {"plan": plan, "iterations": 0}
+    tokens = state.get("total_tokens", 0) + _extract_tokens(res.get("raw"))
+    return {
+        "plan": res["parsed"],
+        "iterations": 0,
+        "attempt_history": [],
+        "total_tokens": tokens,
+    }
 
 
-def _strip_code_fences(code: str) -> str:
-    """Remove accidental markdown ```python ... ``` fences from LLM code output."""
-    text = code.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    return text
-
-
-def coder_node(state: AgentState) -> dict:
-    """Node 3: Generate `solution.py` and `test_solution.py`, or self-correct from pytest errors."""
-    llm = get_llm(temperature=0.1).with_structured_output(CodeOutput)
+def test_writer_node(state: AgentState) -> dict:
+    """Node 3: Independently write `test_solution.py` from the ArchitecturePlan ONLY."""
+    llm = get_llm(temperature=0.1).with_structured_output(TestOutput, include_raw=True)
     plan: ArchitecturePlan = state["plan"]
-    current_attempt = state.get("iterations", 0) + 1
 
     prompt_parts = [
         f"Feature Requirement:\n{state['requirement']}",
         f"\nApproved Architecture Plan:\n{plan.model_dump_json(indent=2)}",
     ]
+    if state.get("human_feedback"):
+        prompt_parts.append(f"\nHuman Approval Notes:\n{state['human_feedback']}")
+
+    res = llm.invoke([
+        SystemMessage(content=TEST_WRITER_SYSTEM_PROMPT),
+        HumanMessage(content="\n".join(prompt_parts)),
+    ])
+    tokens = state.get("total_tokens", 0) + _extract_tokens(res.get("raw"))
+    return {
+        "test_code": _strip_code_fences(res["parsed"].test_code),
+        "total_tokens": tokens,
+    }
+
+
+def coder_node(state: AgentState) -> dict:
+    """Node 4: Implement `solution.py` (and self-correct against independent pytest failures)."""
+    llm = get_llm(temperature=0.1).with_structured_output(SolutionOutput, include_raw=True)
+    plan: ArchitecturePlan = state["plan"]
+    current_attempt = state.get("iterations", 0) + 1
+    prev_solution = state.get("solution_code", "")
+
+    prompt_parts = [
+        f"Feature Requirement:\n{state['requirement']}",
+        f"\nApproved Architecture Plan:\n{plan.model_dump_json(indent=2)}",
+        f"\nIndependent Test Suite (`test_solution.py`) your code must pass:\n{state.get('test_code', '')}",
+    ]
 
     if state.get("human_feedback"):
         prompt_parts.append(f"\nHuman Approval Notes:\n{state['human_feedback']}")
 
-    # ReAct-style self-correction: feed previous code + pytest failure back to the Coder
     if current_attempt > 1 and state.get("test_output"):
         prompt_parts.append(
             f"\nPrevious Attempt (#{current_attempt - 1}) FAILED.\n"
-            f"Error Output:\n{state['test_output']}\n\n"
-            f"Previous solution.py:\n{state.get('solution_code', '')}\n\n"
-            f"Previous test_solution.py:\n{state.get('test_code', '')}\n\n"
-            "Fix the exact syntax or logic error and return complete, valid Python for both files."
+            f"Pytest Output:\n{state['test_output']}\n\n"
+            f"Previous solution.py:\n{prev_solution}\n\n"
+            "Fix the exact syntax or logic error in `solution.py` and return complete, valid Python."
         )
 
-    code_output = llm.invoke([
+    res = llm.invoke([
         SystemMessage(content=CODER_SYSTEM_PROMPT),
         HumanMessage(content="\n".join(prompt_parts)),
     ])
+    new_solution = _strip_code_fences(res["parsed"].solution_code)
+    tokens = state.get("total_tokens", 0) + _extract_tokens(res.get("raw"))
+
+    diff_text = ""
+    if current_attempt > 1 and prev_solution:
+        diff_lines = difflib.unified_diff(
+            prev_solution.splitlines(),
+            new_solution.splitlines(),
+            fromfile=f"solution_attempt_{current_attempt - 1}.py",
+            tofile=f"solution_attempt_{current_attempt}.py",
+            lineterm="",
+        )
+        diff_text = "\n".join(diff_lines)
+
+    history = list(state.get("attempt_history") or [])
+    history.append({
+        "attempt": current_attempt,
+        "solution_code": new_solution,
+        "diff": diff_text,
+        "passed": None,
+        "test_output": "",
+    })
 
     return {
-        "solution_code": _strip_code_fences(code_output.solution_code),
-        "test_code": _strip_code_fences(code_output.test_code),
+        "solution_code": new_solution,
         "iterations": current_attempt,
+        "attempt_history": history,
+        "total_tokens": tokens,
     }
 
 
 def tester_node(state: AgentState) -> dict:
-    """Node 4: Run generated code & tests inside the isolated pytest sandbox."""
+    """Node 5: Run generated code & independent tests inside the isolated sandbox."""
     passed, output = run_tests_in_sandbox(
         solution_code=state["solution_code"],
         test_code=state["test_code"],
         timeout_seconds=10,
     )
-    return {"tests_passed": passed, "test_output": output}
+
+    history = list(state.get("attempt_history") or [])
+    if history:
+        history[-1] = {**history[-1], "passed": passed, "test_output": output}
+
+    return {
+        "tests_passed": passed,
+        "test_output": output,
+        "attempt_history": history,
+    }
 
 
 def documenter_node(state: AgentState) -> dict:
-    """Node 5: Generate a clean README.md for the final deliverable."""
+    """Node 6: Generate a clean README.md for the final deliverable."""
     llm = get_llm(temperature=0.2)
     plan: ArchitecturePlan = state["plan"]
 
@@ -172,7 +239,8 @@ def documenter_node(state: AgentState) -> dict:
             part.get("text", str(part)) if isinstance(part, dict) else str(part)
             for part in content
         )
-    return {"readme_md": str(content)}
+    tokens = state.get("total_tokens", 0) + _extract_tokens(response)
+    return {"readme_md": str(content), "total_tokens": tokens}
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +253,7 @@ def route_after_guardrail(state: AgentState) -> str:
 
 
 def route_after_tester(state: AgentState) -> str:
-    """ReAct retry loop: route back to Coder on failure if retries remain, else Documenter."""
+    """ReAct-style retry loop: route back to Coder on failure if retries remain, else Documenter."""
     if not state.get("tests_passed", False) and state.get("iterations", 0) < MAX_RETRIES:
         return "coder"
     return "documenter"
@@ -199,21 +267,21 @@ def build_graph():
     """Compile the CodeForge AI StateGraph with MemorySaver HITL checkpointing."""
     builder = StateGraph(AgentState)
 
-    # Register all nodes
     builder.add_node("guardrail", guardrail_node)
     builder.add_node("architect", architect_node)
+    builder.add_node("test_writer", test_writer_node)
     builder.add_node("coder", coder_node)
     builder.add_node("tester", tester_node)
     builder.add_node("documenter", documenter_node)
 
-    # Wire edges
     builder.add_edge(START, "guardrail")
     builder.add_conditional_edges(
         "guardrail",
         route_after_guardrail,
         {"architect": "architect", END: END},
     )
-    builder.add_edge("architect", "coder")
+    builder.add_edge("architect", "test_writer")
+    builder.add_edge("test_writer", "coder")
     builder.add_edge("coder", "tester")
     builder.add_conditional_edges(
         "tester",
@@ -222,12 +290,8 @@ def build_graph():
     )
     builder.add_edge("documenter", END)
 
-    # MemorySaver stores state per `thread_id`. Using `interrupt_after=["architect"]`
-    # pauses once after the Architect finishes for HITL plan review, while allowing
-    # the `coder <-> tester` retry loop to run up to MAX_RETRIES without re-pausing.
     checkpointer = MemorySaver()
     return builder.compile(checkpointer=checkpointer, interrupt_after=["architect"])
 
 
-# Shared compiled graph instance for the FastAPI backend
 codeforge_graph = build_graph()

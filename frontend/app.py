@@ -816,7 +816,18 @@ if st.session_state.status == "awaiting_approval" and st.session_state.plan:
                             node = msg.get("node")
                             if msg.get("iterations"):
                                 cur_iter = msg["iterations"]
-                            if node == "coder":
+                            if node == "test_writer":
+                                render_live_stepper(
+                                    stepper_placeholder,
+                                    [
+                                        ("1. Guardrail", "done", "Safe request verified"),
+                                        ("2. Architect", "done", "Plan approved"),
+                                        ("3. HITL Review", "done", "Approved by user"),
+                                        ("4. Coder ↔ Sandbox", "running", "Independent Test Writer created suite…"),
+                                        ("5. Documenter", "pending", "Waiting for tests"),
+                                    ],
+                                )
+                            elif node == "coder":
                                 render_live_stepper(
                                     stepper_placeholder,
                                     [
@@ -938,14 +949,17 @@ if st.session_state.status == "completed" and st.session_state.result:
     iterations = res.get("iterations", 0)
     passed = res.get("tests_passed", False)
     elapsed = res.get("elapsed_seconds")
+    total_tokens = res.get("total_tokens", 0)
+    attempt_history = res.get("attempt_history") or []
     loc = len(sol_code.splitlines()) + len(test_code.splitlines())
 
-    # 4 Metric Cards
-    m1, m2, m3, m4 = st.columns(4)
+    # 5 Metric Cards
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Tests Passed", "PASSED ✅" if passed else "FAILED ❌")
     m2.metric("Attempts Used", f"Attempt {iterations} of 3")
     m3.metric("Lines of Code", f"{loc} LOC")
-    m4.metric("Time Taken", f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "Saved")
+    m4.metric("Tokens Used", f"{total_tokens:,}" if total_tokens else "—")
+    m5.metric("Time Taken", f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "Saved")
 
     # Self-correction timeline
     tl_items = []
@@ -958,18 +972,47 @@ if st.session_state.status == "completed" and st.session_state.result:
             tl_items.append(f'<span class="tl-chip">{badge} (Attempt {idx})</span>')
     st.markdown(f'<div class="timeline-row">{"".join(tl_items)}</div>', unsafe_allow_html=True)
 
-    if st.session_state.zip_bytes:
-        st.download_button(
-            label="📦 Download Complete Project ZIP (solution.py + test_solution.py + README.md)",
-            data=st.session_state.zip_bytes,
-            file_name=f"codeforge_{st.session_state.thread_id[:8]}.zip",
-            mime="application/zip",
-            type="primary",
-            use_container_width=True,
-        )
+    dl_col, gh_col = st.columns([1.3, 1])
+    with dl_col:
+        if st.session_state.zip_bytes:
+            st.download_button(
+                label="📦 Download Complete Project ZIP",
+                data=st.session_state.zip_bytes,
+                file_name=f"codeforge_{st.session_state.thread_id[:8]}.zip",
+                mime="application/zip",
+                type="primary",
+                use_container_width=True,
+            )
+    with gh_col:
+        with st.expander("🚀 Push directly to GitHub"):
+            gh_repo = st.text_input("New Repo Name", value=f"codeforge-{st.session_state.thread_id[:6]}")
+            gh_token = st.text_input("GitHub Token (repo scope)", type="password")
+            gh_priv = st.checkbox("Private repository", value=False)
+            if st.button("Push to GitHub", use_container_width=True):
+                if not gh_token.strip() or not gh_repo.strip():
+                    st.warning("Provide both a repo name and a GitHub token.")
+                else:
+                    try:
+                        p_resp = requests.post(
+                            f"{BACKEND_URL}/push-github",
+                            headers=auth_headers(),
+                            json={
+                                "thread_id": st.session_state.thread_id,
+                                "github_token": gh_token,
+                                "repo_name": gh_repo,
+                                "private": gh_priv,
+                            },
+                            timeout=30,
+                        )
+                        if p_resp.ok:
+                            st.success(f"Pushed! Repo: {p_resp.json()['repo_url']}")
+                        else:
+                            st.error(extract_error(p_resp))
+                    except requests.RequestException as exc:
+                        st.error(f"GitHub push failed: {exc}")
 
-    tab_code, tab_tests, tab_docs, tab_arch, tab_logs = st.tabs(
-        ["📄 Code", "🧪 Tests", "📘 Docs", "📐 Architecture", "🖥️ Logs"]
+    tab_code, tab_tests, tab_docs, tab_arch, tab_diffs, tab_logs = st.tabs(
+        ["📄 Code", "🧪 Tests", "📘 Docs", "📐 Architecture", "🔍 Retry Diffs", "🖥️ Logs"]
     )
 
     with tab_code:
@@ -1000,6 +1043,15 @@ if st.session_state.status == "completed" and st.session_state.result:
                 st.markdown(f"- {edge}")
         else:
             st.caption("No architecture plan recorded.")
+
+    with tab_diffs:
+        diffs = [h for h in attempt_history if h.get("diff")]
+        if not diffs:
+            st.info("No retry diffs recorded (passed on first attempt or loaded from history).")
+        else:
+            for item in diffs:
+                st.markdown(f"**Attempt {item['attempt']} — Changes Applied**")
+                st.code(item["diff"], language="diff")
 
     with tab_logs:
         st.markdown(f"**Attempt {iterations} of 3 — Sandbox Pytest Output**")
