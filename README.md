@@ -2,39 +2,53 @@
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-Streamlit-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://codeforge-ai-nrtuoohzm9ukjewcincjwf.streamlit.app/)
 [![Backend API](https://img.shields.io/badge/API%20Docs-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://codeforge-ai-4spa.onrender.com/docs)
+[![CI](https://github.com/Bhushan30116/codeforge-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Bhushan30116/codeforge-ai/actions/workflows/ci.yml)
 
 A production-style multi-agent AI system built with **LangGraph**, **Pydantic**, **FastAPI**, **SQLite**, **Streamlit**, and **Docker**.
 
-CodeForge AI takes a plain-English feature requirement, designs a structured architecture plan, pauses for **Human-in-the-Loop (HITL)** approval, writes `solution.py` + `test_solution.py`, executes `pytest` inside an isolated sandbox, self-corrects failing code by reading tracebacks (up to 3 retries), and packages the tested code with a generated `README.md` into a downloadable `.zip`.
+CodeForge AI takes a plain-English feature requirement, designs a structured architecture plan, pauses for **Human-in-the-Loop (HITL)** approval, writes `solution.py` + `test_solution.py`, executes `pytest` inside an isolated sandbox, self-corrects failing code by reading tracebacks (up to 3 retries) with live **Server-Sent Events (SSE)** progress streaming, and packages the tested code with a generated `README.md` into a downloadable `.zip`.
 
 ## Architecture
 
-```
-START
-  │
-  ▼
-[Guardrail] ──(invalid/unsafe)──▶ END
-  │
-  ▼ (valid)
-[Architect] ──▶ (HITL Interrupt: MemorySaver `interrupt_before=["coder"]`)
-  │
-  ▼ (approved)
-[Coder] ◀──(retry < 3 & failed)──┐
-  │                              │
-  ▼                              │
-[Sandbox Tester] ────────────────┘
-  │
-  ▼ (passed or max retries)
-[Documenter] ──▶ END
+```mermaid
+flowchart LR
+    START([Start]) --> G[Guardrail Node]
+    G -->|Unsafe / Invalid| END1([End])
+    G -->|Valid| A[Architect Node]
+    A -->|HITL Pause: interrupt_after| H{Human Review}
+    H -->|Request Changes| A
+    H -->|Reject| END2([End])
+    H -->|Approve| C[Coder Node]
+    C --> T[Sandbox Tester Node]
+    T -->|"Failed & attempts < 3 (ReAct)"| C
+    T -->|Passed or max retries| D[Documenter Node]
+    D --> END3([End + ZIP])
 ```
 
 ## Key Concepts Showcased
 - **Structured Outputs (`Pydantic`)**: `ArchitecturePlan` and `CodeOutput` enforce validated JSON responses via `with_structured_output()`.
 - **Stateful Orchestration (`LangGraph`)**: `StateGraph(AgentState)` with conditional routing (`route_after_guardrail`, `route_after_tester`).
-- **Human-in-the-Loop (HITL)**: `MemorySaver` checkpointer + `interrupt_before=["coder"]` lets users approve or request revisions before code generation.
-- **ReAct Self-Correction**: Failing `pytest` tracebacks are fed back to the Coder node for up to 3 attempts.
-- **Sandboxed Execution**: AST-based import/builtin blocklist + `tempfile.TemporaryDirectory()` + 10s `subprocess` timeout.
-- **Full-Stack Delivery**: FastAPI backend (`/generate`, `/approve`, `/download/{thread_id}`) + Streamlit UI + Docker Compose.
+- **Human-in-the-Loop (HITL)**: `MemorySaver` checkpointer + `interrupt_after=["architect"]` pauses for plan review (Approve / Request Changes / Reject) without interrupting the retry loop.
+- **ReAct Self-Correction + SSE Streaming**: Failing `pytest` tracebacks and prior code are fed back to the Coder node (up to 3 attempts), streamed live to the UI via `POST /approve/stream`.
+- **Sandboxed Execution**: AST-based import/builtin blocklist (`os`, `sys`, `subprocess`, `eval`, `exec`, `open`, etc.) + `tempfile.TemporaryDirectory()` + 10s `subprocess` timeout.
+- **Persistence & Auth**: SQLite (`users`, `sessions`, `projects`) with salted PBKDF2-HMAC-SHA256 password hashing and Bearer token authentication.
+
+## Evaluation Benchmark (`evals/run_eval.py`)
+
+Run the 15-prompt benchmark suite (LRU Cache, Token Bucket, Password Validator, CSV Parser, MinStack, Trie, Topological Sort, etc.) to measure pass rate, average retries, and latency:
+
+```bash
+python -m evals.run_eval
+# Or test a quick 3-prompt subset:
+python -m evals.run_eval --limit 3
+```
+
+## Running Tests
+
+```bash
+pytest tests/ -v
+```
+Tests cover the AST safety checker & pytest sandbox (`tests/test_sandbox.py`), SQLite auth & project CRUD (`tests/test_db.py`), and Guardrail/LangGraph routers (`tests/test_graph_routers.py`), and run automatically on every push via GitHub Actions.
 
 ## Quickstart (Local)
 
@@ -48,16 +62,12 @@ START
 2. **Configure environment variables**
    ```bash
    cp .env.example .env
-   # Add your GOOGLE_API_KEY (and optional LANGCHAIN_API_KEY for LangSmith)
+   # Add your GOOGLE_API_KEY
    ```
 
-3. **Start the FastAPI backend**
+3. **Start the FastAPI backend & Streamlit frontend**
    ```bash
    uvicorn backend.main:app --reload --port 8000
-   ```
-
-4. **Start the Streamlit frontend** (in a second terminal)
-   ```bash
    streamlit run frontend/app.py
    ```
 
@@ -65,8 +75,11 @@ START
 
 ```bash
 cp .env.example .env
-# Edit .env with your GOOGLE_API_KEY
 docker compose up --build
 ```
-- Frontend: `http://localhost:8501`
-- Backend API docs: `http://localhost:8000/docs`
+
+## Limitations & Production Trade-offs
+- **Sandbox Isolation**: Uses AST static analysis + `tempfile.TemporaryDirectory()` + `subprocess` timeout rather than OS-level container/seccomp isolation (e.g., gVisor or Firecracker). Suitable for demo/educational workloads, not untrusted multi-tenant execution.
+- **In-Memory Checkpointer**: LangGraph's `MemorySaver` stores paused HITL threads in RAM, so a server restart clears active *in-flight* HITL threads (completed projects remain saved in SQLite). Production deployments should use `PostgresSaver`.
+- **Ephemeral Free-Tier Storage**: On free cloud hosts (e.g., Render Free), local `codeforge.db` resets on redeploy unless backed by a persistent disk or external Postgres database.
+- **Single-Module Scope**: Code generation targets self-contained single-module solutions (`solution.py` + `test_solution.py`) rather than multi-file repositories.

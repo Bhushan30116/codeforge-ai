@@ -13,6 +13,7 @@ Endpoints:
 """
 
 import io
+import json
 import time
 import uuid
 import zipfile
@@ -342,6 +343,81 @@ def approve_or_revise(
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/approve/stream")
+def approve_stream(
+    req: ApproveRequest,
+    current_user: dict = Depends(get_current_user),
+) -> StreamingResponse:
+    """Stream live LangGraph node updates via Server-Sent Events (SSE) after approval."""
+    project = db.get_project(req.thread_id, current_user["id"])
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found for your account.")
+
+    config = {"configurable": {"thread_id": req.thread_id}}
+    snapshot = codeforge_graph.get_state(config)
+    if not snapshot or not snapshot.values:
+        raise HTTPException(
+            status_code=400,
+            detail="In-memory graph state expired (server restarted). Please generate a new plan.",
+        )
+
+    def event_generator():
+        try:
+            if req.feedback:
+                codeforge_graph.update_state(config, {"human_feedback": req.feedback})
+
+            started_at = time.perf_counter()
+            for chunk in codeforge_graph.stream(None, config=config, stream_mode="updates"):
+                for node_name, node_data in chunk.items():
+                    event_payload = {
+                        "event": "node",
+                        "node": node_name,
+                        "iterations": node_data.get("iterations"),
+                        "tests_passed": node_data.get("tests_passed"),
+                    }
+                    yield f"data: {json.dumps(event_payload)}\n\n"
+
+            elapsed = round(time.perf_counter() - started_at, 2)
+            final_values = codeforge_graph.get_state(config).values
+
+            db.save_project(
+                thread_id=req.thread_id,
+                user_id=current_user["id"],
+                requirement=project["requirement"],
+                status="completed",
+                plan=final_values.get("plan"),
+                solution_code=final_values.get("solution_code"),
+                test_code=final_values.get("test_code"),
+                tests_passed=final_values.get("tests_passed"),
+                test_output=final_values.get("test_output"),
+                iterations=final_values.get("iterations", 0),
+                readme_md=final_values.get("readme_md"),
+            )
+
+            plan_obj = final_values.get("plan")
+            plan_dict = plan_obj.model_dump() if hasattr(plan_obj, "model_dump") else plan_obj
+            complete_payload = {
+                "event": "complete",
+                "payload": {
+                    "thread_id": req.thread_id,
+                    "status": "completed",
+                    "plan": plan_dict,
+                    "solution_code": final_values.get("solution_code"),
+                    "test_code": final_values.get("test_code"),
+                    "tests_passed": final_values.get("tests_passed"),
+                    "test_output": final_values.get("test_output"),
+                    "iterations": final_values.get("iterations", 0),
+                    "elapsed_seconds": elapsed,
+                    "readme_md": final_values.get("readme_md"),
+                },
+            }
+            yield f"data: {json.dumps(complete_payload)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'event': 'error', 'detail': str(exc)})}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 @app.get("/download/{thread_id}")

@@ -11,6 +11,7 @@ Implements:
 """
 
 import html
+import json
 import os
 import re
 import requests
@@ -783,25 +784,86 @@ if st.session_state.status == "awaiting_approval" and st.session_state.plan:
                     ("1. Guardrail", "done", "Safe request verified"),
                     ("2. Architect", "done", "Plan approved"),
                     ("3. HITL Review", "done", "Approved by user"),
-                    ("4. Coder ↔ Sandbox", "running", "Coding & running pytest (up to 3x)…"),
-                    ("5. Documenter", "running", "Writing README.md…"),
+                    ("4. Coder ↔ Sandbox", "running", "Starting Coder agent…"),
+                    ("5. Documenter", "pending", "Waiting for tests"),
                 ],
             )
+            data = None
             try:
-                resp = requests.post(
-                    f"{BACKEND_URL}/approve",
+                with requests.post(
+                    f"{BACKEND_URL}/approve/stream",
                     headers=auth_headers(),
                     json={
                         "thread_id": st.session_state.thread_id,
                         "approved": True,
                         "feedback": feedback or None,
                     },
+                    stream=True,
                     timeout=180,
-                )
-                if not resp.ok:
-                    st.error(f"Execution error: {extract_error(resp)}")
+                ) as resp:
+                    if not resp.ok:
+                        st.error(f"Execution error: {extract_error(resp)}")
+                        st.stop()
+
+                    cur_iter = 1
+                    for raw_line in resp.iter_lines(decode_unicode=True):
+                        if not raw_line or not raw_line.startswith("data: "):
+                            continue
+                        msg = json.loads(raw_line[6:])
+                        evt = msg.get("event")
+
+                        if evt == "node":
+                            node = msg.get("node")
+                            if msg.get("iterations"):
+                                cur_iter = msg["iterations"]
+                            if node == "coder":
+                                render_live_stepper(
+                                    stepper_placeholder,
+                                    [
+                                        ("1. Guardrail", "done", "Safe request verified"),
+                                        ("2. Architect", "done", "Plan approved"),
+                                        ("3. HITL Review", "done", "Approved by user"),
+                                        ("4. Coder ↔ Sandbox", "running", f"Attempt {cur_iter}/3: running pytest…"),
+                                        ("5. Documenter", "pending", "Waiting for tests"),
+                                    ],
+                                )
+                            elif node == "tester":
+                                passed_now = bool(msg.get("tests_passed"))
+                                render_live_stepper(
+                                    stepper_placeholder,
+                                    [
+                                        ("1. Guardrail", "done", "Safe request verified"),
+                                        ("2. Architect", "done", "Plan approved"),
+                                        ("3. HITL Review", "done", "Approved by user"),
+                                        (
+                                            "4. Coder ↔ Sandbox",
+                                            "done" if passed_now else "running",
+                                            f"Attempt {cur_iter}/3 {'passed!' if passed_now else 'failed — retrying…'}",
+                                        ),
+                                        ("5. Documenter", "running", "Generating README.md…"),
+                                    ],
+                                )
+                            elif node == "documenter":
+                                render_live_stepper(
+                                    stepper_placeholder,
+                                    [
+                                        ("1. Guardrail", "done", "Safe request verified"),
+                                        ("2. Architect", "done", "Plan approved"),
+                                        ("3. HITL Review", "done", "Approved by user"),
+                                        ("4. Coder ↔ Sandbox", "done", f"Finished in {cur_iter}/3 attempt(s)"),
+                                        ("5. Documenter", "done", "README.md generated"),
+                                    ],
+                                )
+                        elif evt == "complete":
+                            data = msg["payload"]
+                        elif evt == "error":
+                            st.error(f"Execution error: {msg.get('detail')}")
+                            st.stop()
+
+                if not data:
+                    st.error("Stream ended without a completion payload.")
                     st.stop()
-                data = resp.json()
+
                 zip_resp = requests.get(
                     f"{BACKEND_URL}/download/{st.session_state.thread_id}",
                     headers=auth_headers(),
