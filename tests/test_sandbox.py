@@ -32,7 +32,8 @@ def test_catches_syntax_error():
     assert "SyntaxError" in err
 
 
-def test_run_tests_in_sandbox_passes():
+def test_run_tests_in_sandbox_passes(monkeypatch):
+    monkeypatch.setenv("SANDBOX_MODE", "subprocess")
     sol = "def multiply(a: int, b: int) -> int:\n    return a * b\n"
     tst = "from solution import multiply\n\ndef test_multiply():\n    assert multiply(3, 4) == 12\n"
     passed, output = run_tests_in_sandbox(sol, tst, timeout_seconds=10)
@@ -40,7 +41,8 @@ def test_run_tests_in_sandbox_passes():
     assert "1 passed" in output
 
 
-def test_run_tests_in_sandbox_fails_on_assertion():
+def test_run_tests_in_sandbox_fails_on_assertion(monkeypatch):
+    monkeypatch.setenv("SANDBOX_MODE", "subprocess")
     sol = "def multiply(a: int, b: int) -> int:\n    return a + b\n"
     tst = "from solution import multiply\n\ndef test_multiply():\n    assert multiply(3, 4) == 12\n"
     passed, output = run_tests_in_sandbox(sol, tst, timeout_seconds=10)

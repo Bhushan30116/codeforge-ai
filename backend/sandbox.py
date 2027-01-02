@@ -116,12 +116,12 @@ def build_docker_command(
 
 
 def is_docker_available() -> bool:
-    """Return True if Docker CLI and daemon are both reachable."""
+    """Return True if Docker CLI, daemon, and the sandbox image are all ready."""
     if not shutil.which("docker"):
         return False
     try:
         probe = subprocess.run(
-            ["docker", "info"],
+            ["docker", "image", "inspect", DEFAULT_SANDBOX_IMAGE],
             capture_output=True,
             text=True,
             timeout=3,
