@@ -814,32 +814,39 @@ if st.session_state.status == "awaiting_approval" and st.session_state.plan:
 
                         if evt == "node":
                             node = msg.get("node")
+                            timings = msg.get("stage_timings") or {}
                             if msg.get("iterations"):
                                 cur_iter = msg["iterations"]
                             if node == "test_writer":
+                                tw_s = timings.get("test_writer")
+                                tw_txt = f"Test suite ready ({tw_s}s)" if tw_s else "Independent Test Writer finished"
                                 render_live_stepper(
                                     stepper_placeholder,
                                     [
                                         ("1. Guardrail", "done", "Safe request verified"),
                                         ("2. Architect", "done", "Plan approved"),
                                         ("3. HITL Review", "done", "Approved by user"),
-                                        ("4. Coder ↔ Sandbox", "running", "Independent Test Writer created suite…"),
+                                        ("4. Coder ↔ Sandbox", "running", f"{tw_txt} — coding…"),
                                         ("5. Documenter", "pending", "Waiting for tests"),
                                     ],
                                 )
                             elif node == "coder":
+                                c_s = timings.get(f"coder_attempt_{cur_iter}")
+                                c_txt = f"coded in {c_s}s, " if c_s else ""
                                 render_live_stepper(
                                     stepper_placeholder,
                                     [
                                         ("1. Guardrail", "done", "Safe request verified"),
                                         ("2. Architect", "done", "Plan approved"),
                                         ("3. HITL Review", "done", "Approved by user"),
-                                        ("4. Coder ↔ Sandbox", "running", f"Attempt {cur_iter}/3: running pytest…"),
+                                        ("4. Coder ↔ Sandbox", "running", f"Attempt {cur_iter}/3: {c_txt}running pytest…"),
                                         ("5. Documenter", "pending", "Waiting for tests"),
                                     ],
                                 )
                             elif node == "tester":
                                 passed_now = bool(msg.get("tests_passed"))
+                                t_s = timings.get(f"tester_attempt_{cur_iter}")
+                                t_txt = f" ({t_s}s)" if t_s else ""
                                 render_live_stepper(
                                     stepper_placeholder,
                                     [
@@ -849,12 +856,14 @@ if st.session_state.status == "awaiting_approval" and st.session_state.plan:
                                         (
                                             "4. Coder ↔ Sandbox",
                                             "done" if passed_now else "running",
-                                            f"Attempt {cur_iter}/3 {'passed!' if passed_now else 'failed — retrying…'}",
+                                            f"Attempt {cur_iter}/3 {'passed' if passed_now else 'failed — retrying'}{t_txt}",
                                         ),
-                                        ("5. Documenter", "running", "Generating README.md…"),
+                                        ("5. Documenter", "running" if passed_now or cur_iter >= 3 else "pending", "Generating README.md…" if passed_now or cur_iter >= 3 else "Waiting for retry"),
                                     ],
                                 )
                             elif node == "documenter":
+                                d_s = timings.get("documenter")
+                                d_txt = f"README.md generated ({d_s}s)" if d_s else "README.md generated"
                                 render_live_stepper(
                                     stepper_placeholder,
                                     [
@@ -862,7 +871,7 @@ if st.session_state.status == "awaiting_approval" and st.session_state.plan:
                                         ("2. Architect", "done", "Plan approved"),
                                         ("3. HITL Review", "done", "Approved by user"),
                                         ("4. Coder ↔ Sandbox", "done", f"Finished in {cur_iter}/3 attempt(s)"),
-                                        ("5. Documenter", "done", "README.md generated"),
+                                        ("5. Documenter", "done", d_txt),
                                     ],
                                 )
                         elif evt == "complete":
@@ -1060,4 +1069,10 @@ if st.session_state.status == "completed" and st.session_state.result:
 
     with tab_logs:
         st.markdown(f"**Attempt {iterations} of 3 — Sandbox Pytest Output**")
+        stage_timings = res.get("stage_timings") or {}
+        if stage_timings:
+            st.markdown("**Stage Timings (seconds)**")
+            t_cols = st.columns(min(len(stage_timings), 5))
+            for idx, (stage_name, sec) in enumerate(stage_timings.items()):
+                t_cols[idx % len(t_cols)].metric(stage_name, f"{sec}s")
         render_terminal_output(res.get("test_output", ""))

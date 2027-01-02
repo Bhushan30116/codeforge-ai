@@ -19,7 +19,7 @@ You have NOT seen the implementation—test strictly against the contract, signa
 Rules:
 1. Import from `solution` (e.g., `from solution import ...`) using the exact function/class names in the plan.
 2. Cover normal happy-path behavior AND all listed edge cases.
-3. Keep assertions deterministic and avoid timing-flaky `time.sleep` checks where possible (or use generous tolerances).
+3. Keep assertions deterministic, use small/fast test inputs (finish in <1s), and avoid timing-flaky `time.sleep` checks.
 4. Do NOT use dangerous or blocked imports/calls (`os`, `sys`, `subprocess`, `socket`, `shutil`, `pathlib`, `eval`, `exec`, `__import__`, `open`).
 5. Return ONLY valid Python code—no markdown code fences (no ```python).
 """
@@ -31,7 +31,7 @@ Rules:
 1. Implement every function/class in the plan with clean, readable Python, type hints, and docstrings.
 2. Match the exact function/class names and signatures in the plan so the independent `test_solution.py` imports cleanly.
 3. Do NOT use dangerous or blocked imports/calls (`os`, `sys`, `subprocess`, `socket`, `shutil`, `pathlib`, `eval`, `exec`, `__import__`, `open`).
-4. If `test_output` from a previous failed run is provided, carefully read the pytest traceback, diagnose the root cause in `solution.py`, and fix it.
+4. Always guard `while` loops or generative recursion with explicit bounds so code never hangs. If `test_output` mentions `Sandbox Timeout`, find and fix the infinite/slow loop in `solution.py`.
 5. Return ONLY valid Python code—no markdown code fences (no ```python).
 """
 

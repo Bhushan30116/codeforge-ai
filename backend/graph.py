@@ -10,6 +10,7 @@ Pipeline:
 import difflib
 import os
 import re
+import time
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -28,6 +29,8 @@ from backend.state import AgentState, ArchitecturePlan, SolutionOutput, TestOutp
 load_dotenv()
 
 MAX_RETRIES = 3
+LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
+SANDBOX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "20"))
 
 UNSAFE_PATTERNS = [
     r"\brm\s+-rf\b",
@@ -40,9 +43,14 @@ UNSAFE_PATTERNS = [
 
 
 def get_llm(temperature: float = 0.1) -> ChatGoogleGenerativeAI:
-    """Create the LLM client lazily so importing this module doesn't require an API key."""
+    """Create the LLM client lazily with an explicit per-call timeout."""
     model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    return ChatGoogleGenerativeAI(model=model_name, temperature=temperature)
+    return ChatGoogleGenerativeAI(
+        model=model_name,
+        temperature=temperature,
+        timeout=LLM_TIMEOUT_SECONDS,
+        max_retries=1,
+    )
 
 
 def _strip_code_fences(code: str) -> str:
@@ -95,6 +103,7 @@ def guardrail_node(state: AgentState) -> dict:
 
 def architect_node(state: AgentState) -> dict:
     """Node 2: Design a structured `ArchitecturePlan` using Pydantic structured output."""
+    t0 = time.perf_counter()
     llm = get_llm(temperature=0.1).with_structured_output(ArchitecturePlan, include_raw=True)
 
     user_prompt = f"Feature Requirement:\n{state['requirement']}"
@@ -105,17 +114,22 @@ def architect_node(state: AgentState) -> dict:
         SystemMessage(content=ARCHITECT_SYSTEM_PROMPT),
         HumanMessage(content=user_prompt),
     ])
+    elapsed = round(time.perf_counter() - t0, 2)
+    timings = dict(state.get("stage_timings") or {})
+    timings["architect"] = elapsed
     tokens = state.get("total_tokens", 0) + _extract_tokens(res.get("raw"))
     return {
         "plan": res["parsed"],
         "iterations": 0,
         "attempt_history": [],
         "total_tokens": tokens,
+        "stage_timings": timings,
     }
 
 
 def test_writer_node(state: AgentState) -> dict:
     """Node 3: Independently write `test_solution.py` from the ArchitecturePlan ONLY."""
+    t0 = time.perf_counter()
     llm = get_llm(temperature=0.1).with_structured_output(TestOutput, include_raw=True)
     plan: ArchitecturePlan = state["plan"]
 
@@ -130,15 +144,20 @@ def test_writer_node(state: AgentState) -> dict:
         SystemMessage(content=TEST_WRITER_SYSTEM_PROMPT),
         HumanMessage(content="\n".join(prompt_parts)),
     ])
+    elapsed = round(time.perf_counter() - t0, 2)
+    timings = dict(state.get("stage_timings") or {})
+    timings["test_writer"] = elapsed
     tokens = state.get("total_tokens", 0) + _extract_tokens(res.get("raw"))
     return {
         "test_code": _strip_code_fences(res["parsed"].test_code),
         "total_tokens": tokens,
+        "stage_timings": timings,
     }
 
 
 def coder_node(state: AgentState) -> dict:
     """Node 4: Implement `solution.py` (and self-correct against independent pytest failures)."""
+    t0 = time.perf_counter()
     llm = get_llm(temperature=0.1).with_structured_output(SolutionOutput, include_raw=True)
     plan: ArchitecturePlan = state["plan"]
     current_attempt = state.get("iterations", 0) + 1
@@ -179,6 +198,10 @@ def coder_node(state: AgentState) -> dict:
         )
         diff_text = "\n".join(diff_lines)
 
+    elapsed = round(time.perf_counter() - t0, 2)
+    timings = dict(state.get("stage_timings") or {})
+    timings[f"coder_attempt_{current_attempt}"] = elapsed
+
     history = list(state.get("attempt_history") or [])
     history.append({
         "attempt": current_attempt,
@@ -186,6 +209,7 @@ def coder_node(state: AgentState) -> dict:
         "diff": diff_text,
         "passed": None,
         "test_output": "",
+        "elapsed_s": elapsed,
     })
 
     return {
@@ -193,16 +217,21 @@ def coder_node(state: AgentState) -> dict:
         "iterations": current_attempt,
         "attempt_history": history,
         "total_tokens": tokens,
+        "stage_timings": timings,
     }
 
 
 def tester_node(state: AgentState) -> dict:
     """Node 5: Run generated code & independent tests inside the isolated sandbox."""
+    t0 = time.perf_counter()
     passed, output, sandbox_mode = run_tests_with_metadata(
         solution_code=state["solution_code"],
         test_code=state["test_code"],
-        timeout_seconds=10,
+        timeout_seconds=SANDBOX_TIMEOUT_SECONDS,
     )
+    elapsed = round(time.perf_counter() - t0, 2)
+    timings = dict(state.get("stage_timings") or {})
+    timings[f"tester_attempt_{state.get('iterations', 1)}"] = elapsed
 
     history = list(state.get("attempt_history") or [])
     if history:
@@ -213,11 +242,13 @@ def tester_node(state: AgentState) -> dict:
         "test_output": output,
         "sandbox_mode": sandbox_mode,
         "attempt_history": history,
+        "stage_timings": timings,
     }
 
 
 def documenter_node(state: AgentState) -> dict:
     """Node 6: Generate a clean README.md for the final deliverable."""
+    t0 = time.perf_counter()
     llm = get_llm(temperature=0.2)
     plan: ArchitecturePlan = state["plan"]
 
@@ -240,8 +271,11 @@ def documenter_node(state: AgentState) -> dict:
             part.get("text", str(part)) if isinstance(part, dict) else str(part)
             for part in content
         )
+    elapsed = round(time.perf_counter() - t0, 2)
+    timings = dict(state.get("stage_timings") or {})
+    timings["documenter"] = elapsed
     tokens = state.get("total_tokens", 0) + _extract_tokens(response)
-    return {"readme_md": str(content), "total_tokens": tokens}
+    return {"readme_md": str(content), "total_tokens": tokens, "stage_timings": timings}
 
 
 # ---------------------------------------------------------------------------

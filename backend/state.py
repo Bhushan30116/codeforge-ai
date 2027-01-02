@@ -70,6 +70,7 @@ class AgentState(TypedDict, total=False):
 
     # Cost / Observability
     total_tokens: int
+    stage_timings: dict[str, float]
 
     # Documenter output
     readme_md: str

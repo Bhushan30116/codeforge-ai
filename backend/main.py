@@ -125,6 +125,7 @@ class ApproveResponse(BaseModel):
     attempt_history: list[dict[str, Any]] = Field(default_factory=list)
     sandbox_mode: Optional[str] = None
     total_tokens: int = 0
+    stage_timings: dict[str, float] = Field(default_factory=dict)
     elapsed_seconds: Optional[float] = None
     readme_md: Optional[str] = None
 
@@ -354,6 +355,7 @@ def approve_or_revise(
             attempt_history=result.get("attempt_history", []),
             sandbox_mode=result.get("sandbox_mode"),
             total_tokens=result.get("total_tokens", 0),
+            stage_timings=result.get("stage_timings", {}),
             elapsed_seconds=elapsed,
             readme_md=result.get("readme_md"),
         )
@@ -392,6 +394,7 @@ def approve_stream(
                         "node": node_name,
                         "iterations": node_data.get("iterations"),
                         "tests_passed": node_data.get("tests_passed"),
+                        "stage_timings": node_data.get("stage_timings", {}),
                     }
                     yield f"data: {json.dumps(event_payload)}\n\n"
 
@@ -428,6 +431,7 @@ def approve_stream(
                     "attempt_history": final_values.get("attempt_history", []),
                     "sandbox_mode": final_values.get("sandbox_mode"),
                     "total_tokens": final_values.get("total_tokens", 0),
+                    "stage_timings": final_values.get("stage_timings", {}),
                     "elapsed_seconds": elapsed,
                     "readme_md": final_values.get("readme_md"),
                 },
